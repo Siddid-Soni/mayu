@@ -195,12 +195,17 @@ struct EtaState {
     counts: Mutex<HashMap<String, (u32, u32)>>,
 }
 
+enum Completion {
+    Outcome(Outcome),
+    Redeliver,
+}
+
 pub struct Runtime<B: Broker> {
     rt: tokio::runtime::Runtime,
     broker: Arc<B>,
     worker_id: String,
     ready: Arc<ReadyQueue>,
-    complete_tx: RwLock<Option<mpsc::UnboundedSender<(u64, Outcome)>>>,
+    complete_tx: RwLock<Option<mpsc::UnboundedSender<(u64, Completion)>>>,
     stop_tx: watch::Sender<bool>,
     inflight: Inflight,
     metrics: Arc<Metrics>,
@@ -295,6 +300,7 @@ impl<B: Broker> Runtime<B> {
             sem,
             cfg.retry.clone(),
             cfg.result_ttl_secs,
+            cfg.max_deliveries,
             Duration::from_millis(cfg.visibility_timeout_ms),
             metrics.clone(),
             active.clone(),
@@ -438,7 +444,16 @@ impl<B: Broker> Runtime<B> {
         // Before the outcome is sent: the code has stopped running, so its resources are free now.
         self.ready.release(token);
         if let Some(tx) = self.complete_tx.read().unwrap().as_ref() {
-            let _ = tx.send((token, outcome));
+            let _ = tx.send((token, Completion::Outcome(outcome)));
+        }
+    }
+
+    /// Returns a task whose child runner crashed to the queue without advancing its attempt count.
+    /// Dead-letters it as a poison message once `delivery_count + redeliveries` would exceed `max_deliveries`.
+    pub fn complete_redeliver(&self, token: u64) {
+        self.ready.release(token);
+        if let Some(tx) = self.complete_tx.read().unwrap().as_ref() {
+            let _ = tx.send((token, Completion::Redeliver));
         }
     }
 
@@ -992,11 +1007,12 @@ async fn record_retrying<B: Broker>(broker: &B, d: &Delivery, r: &Record, deadli
 #[allow(clippy::too_many_arguments)]
 async fn completion_loop<B: Broker>(
     broker: Arc<B>,
-    mut rx: mpsc::UnboundedReceiver<(u64, Outcome)>,
+    mut rx: mpsc::UnboundedReceiver<(u64, Completion)>,
     inflight: Inflight,
     sem: Arc<Semaphore>,
     retry: RetryPolicy,
     ttl: Option<u64>,
+    max_deliveries: u64,
     record_deadline: Duration,
     metrics: Arc<Metrics>,
     active: Option<Arc<Active>>,
@@ -1008,7 +1024,7 @@ async fn completion_loop<B: Broker>(
     // writes are outstanding and no further bound is needed.
     let mut writes = JoinSet::new();
     loop {
-        let (token, outcome) = tokio::select! {
+        let (token, completion) = tokio::select! {
             got = rx.recv() => match got {
                 Some(c) => c,
                 None => break,
@@ -1023,32 +1039,54 @@ async fn completion_loop<B: Broker>(
         let started = f.started;
         let d = f.delivery;
         let ct = d.header.content_type.clone();
-        let rec = match decide(&d.header, outcome, &retry, now_ms(), full_jitter) {
-            Action::Ack { result, links } => {
-                let stored = match (result, ttl) {
-                    (Some(v), Some(ttl_secs)) => Some(StoredResult {
+        let rec = match completion {
+            Completion::Outcome(outcome) => match decide(&d.header, outcome, &retry, now_ms(), full_jitter) {
+                Action::Ack { result, links } => {
+                    let stored = match (result, ttl) {
+                        (Some(v), Some(ttl_secs)) => Some(StoredResult {
+                            id: d.header.id.clone(),
+                            record: ResultRecord::success(v, &ct).encode(),
+                            ttl_secs,
+                        }),
+                        _ => None,
+                    };
+                    // Built once, so retried records reuse the same callback ids.
+                    let follow_ups = links.into_iter().map(|l| {
+                        let mut h = Header::new(l.task, l.queue, l.max_retries, ct.clone());
+                        h.trace_ctx = d.header.trace_ctx.clone();
+                        (h, l.payload)
+                    }).collect();
+                    Record::Ack(stored, follow_ups)
+                }
+                Action::Retry { header } => Record::Retry(header),
+                Action::Dead { error, traceback } => {
+                    let stored = ttl.map(|ttl_secs| StoredResult {
                         id: d.header.id.clone(),
-                        record: ResultRecord::success(v, &ct).encode(),
+                        record: ResultRecord::failure(&error, &traceback, &ct).encode(),
                         ttl_secs,
-                    }),
-                    _ => None,
-                };
-                // Built once, so retried records reuse the same callback ids.
-                let follow_ups = links.into_iter().map(|l| {
-                    let mut h = Header::new(l.task, l.queue, l.max_retries, ct.clone());
-                    h.trace_ctx = d.header.trace_ctx.clone();
-                    (h, l.payload)
-                }).collect();
-                Record::Ack(stored, follow_ups)
-            }
-            Action::Retry { header } => Record::Retry(header),
-            Action::Dead { error, traceback } => {
-                let stored = ttl.map(|ttl_secs| StoredResult {
-                    id: d.header.id.clone(),
-                    record: ResultRecord::failure(&error, &traceback, &ct).encode(),
-                    ttl_secs,
-                });
-                Record::Dead(error, stored)
+                    });
+                    Record::Dead(error, stored)
+                }
+            },
+            Completion::Redeliver => {
+                // This delivery crashed without settling; carry its delivery_count into header.redeliveries
+                // because broker.retry creates a fresh entry that restarts delivery_count at 1.
+                let crashed = u32::try_from(d.delivery_count).unwrap_or(u32::MAX);
+                let mut header = d.header.clone();
+                header.redeliveries = header.redeliveries.saturating_add(crashed);
+                let next_deliveries = u64::from(header.redeliveries).saturating_add(1);
+                if next_deliveries > max_deliveries {
+                    let error = format!("poison message: delivered {next_deliveries} times without completing");
+                    let stored = ttl.map(|ttl_secs| StoredResult {
+                        id: d.header.id.clone(),
+                        record: ResultRecord::failure(&error, "", &ct).encode(),
+                        ttl_secs,
+                    });
+                    Record::Dead(error, stored)
+                } else {
+                    header.eta = Some(now_ms());
+                    Record::Retry(header)
+                }
             }
         };
         let how = match &rec {

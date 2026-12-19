@@ -749,3 +749,102 @@ fn tasks_deferred_many_times_are_never_buried_as_poison() {
     assert!(mem.dead().is_empty(), "deferral is not a crash");
     rt.shutdown(Duration::from_secs(1));
 }
+
+#[test]
+fn complete_redeliver_preserves_attempt_and_increments_redeliveries() {
+    let mem = MemoryBroker::default();
+    let h = Header::new("work", "q", 0, "ct"); // max_retries = 0: a real retry would dead-letter immediately
+    mem.push(&h, b"payload");
+    let cfg = RuntimeConfig { max_deliveries: 3, promote_interval_ms: 10, ..cfg(2, 2) };
+    let rt = start(&mem, cfg);
+
+    let t1 = rt.recv_timeout(RECV).unwrap();
+    assert_eq!(t1.attempt, 0);
+    rt.complete_redeliver(t1.token);
+
+    let t2 = rt.recv_timeout(RECV).unwrap();
+    assert_eq!(t2.id, h.id);
+    assert_eq!(t2.attempt, 0, "redelivery must not burn max_retries");
+    rt.complete_redeliver(t2.token);
+
+    let t3 = rt.recv_timeout(RECV).unwrap();
+    assert_eq!(t3.id, h.id);
+    assert_eq!(t3.attempt, 0);
+    rt.complete(t3.token, Outcome::Success { result: Some(b"ok".to_vec()), links: vec![] });
+    wait_until(|| mem.result(&h.id).is_some());
+    assert!(mem.dead().is_empty());
+    rt.shutdown(Duration::from_secs(1));
+}
+
+#[test]
+fn complete_redeliver_buries_poison_past_max_deliveries() {
+    let mem = MemoryBroker::default();
+    let h = Header::new("crash", "q", 5, "ct");
+    mem.push(&h, b"");
+    let cfg = RuntimeConfig { max_deliveries: 2, promote_interval_ms: 10, ..cfg(2, 2) };
+    let rt = start(&mem, cfg);
+
+    let t1 = rt.recv_timeout(RECV).unwrap();
+    rt.complete_redeliver(t1.token);
+
+    let t2 = rt.recv_timeout(RECV).unwrap();
+    assert_eq!(t2.id, h.id);
+    assert_eq!(t2.attempt, 0);
+    rt.complete_redeliver(t2.token);
+
+    wait_until(|| mem.dead().len() == 1 && mem.pending_len() == 0);
+    assert!(mem.dead()[0].error.contains("poison"), "got: {}", mem.dead()[0].error);
+    assert!(mem.result(&h.id).is_some(), "poison dead-letter stores failure result");
+    assert!(rt.recv_timeout(Duration::from_millis(200)).is_none(), "poison task must not run a 3rd time");
+    rt.shutdown(Duration::from_secs(1));
+}
+
+#[test]
+fn complete_redeliver_with_max_deliveries_one_buries_immediately() {
+    let mem = MemoryBroker::default();
+    let h = Header::new("crash", "q", 3, "ct");
+    mem.push(&h, b"");
+    let cfg = RuntimeConfig { max_deliveries: 1, promote_interval_ms: 10, ..cfg(2, 2) };
+    let rt = start(&mem, cfg);
+
+    let t1 = rt.recv_timeout(RECV).unwrap();
+    rt.complete_redeliver(t1.token);
+
+    wait_until(|| mem.dead().len() == 1 && mem.pending_len() == 0);
+    assert!(mem.dead()[0].error.contains("poison"));
+    assert!(rt.recv_timeout(Duration::from_millis(200)).is_none());
+    rt.shutdown(Duration::from_secs(1));
+}
+
+#[test]
+fn env_synthetic_capacity_enforces_one_task_at_a_time_without_blocking_other_tasks() {
+    let mem = MemoryBroker::default();
+    mem.push(&Header::new("env_task", "q", 0, "ct"), b"1");
+    mem.push(&Header::new("env_task", "q", 0, "ct"), b"2");
+    mem.push(&Header::new("local_task", "q", 0, "ct"), b"3");
+    let resources = Resources {
+        capacity: [("env:legacy".to_string(), 1.0)].into(),
+        requests: [("env_task".to_string(), [("env:legacy".to_string(), 1.0)].into())].into(),
+        ..Resources::default()
+    };
+    let cfg = RuntimeConfig { concurrency: 3, prefetch_multiplier: 2, resources, ..cfg(2, 2) };
+    let rt = start(&mem, cfg);
+
+    let first = rt.recv_timeout(RECV).unwrap();
+    let second = rt.recv_timeout(RECV).unwrap();
+    let names = [first.task.as_str(), second.task.as_str()];
+    assert!(names.contains(&"env_task") && names.contains(&"local_task"), "got {names:?}");
+    // Second env_task must wait while the first holds env:legacy=1.0
+    assert!(rt.recv_timeout(Duration::from_millis(150)).is_none());
+
+    let env_token = if first.task == "env_task" { first.token } else { second.token };
+    let local_token = if first.task == "local_task" { first.token } else { second.token };
+    rt.complete(local_token, Outcome::Success { result: None, links: vec![] });
+    assert!(rt.recv_timeout(Duration::from_millis(100)).is_none(), "env:legacy is still held");
+
+    rt.complete(env_token, Outcome::Success { result: None, links: vec![] });
+    let third = rt.recv_timeout(RECV).unwrap();
+    assert_eq!(third.task, "env_task");
+    rt.complete(third.token, Outcome::Success { result: None, links: vec![] });
+    rt.shutdown(Duration::from_secs(1));
+}

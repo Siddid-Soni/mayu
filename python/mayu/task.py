@@ -6,6 +6,7 @@ import time
 
 from . import otel
 from .handle import TaskHandle
+from .env import Env
 from .pool import Use
 
 RESERVED_OPTIONS = frozenset({"countdown", "eta", "queue", "link", "expires"})
@@ -51,6 +52,9 @@ def check_resources(what: str, resources, *, allow_zero: bool = False) -> dict[s
             raise ValueError(f"{shape}; resource names cannot be empty")
         if name.startswith("pool:"):
             raise ValueError(f"{shape}; resource names starting with 'pool:' are reserved for pools, got {name!r}")
+        if name.startswith("env:"):
+            raise ValueError(f"{shape}; resource names starting with 'env:' are reserved for environments, "
+                             f"got {name!r}")
         if isinstance(amount, bool) or not isinstance(amount, (int, float)):
             raise TypeError(f"{shape}; {name!r} must be a number, got {amount!r}")
         try:
@@ -203,7 +207,7 @@ def _enqueue(app, name: str, queue: str, max_retries: int, args, kwargs, countdo
 class Task:
     def __init__(self, app, fn, *, name: str, queue: str, max_retries: int, retry_on: tuple,
                  soft_time_limit: float | None = None, hard_time_limit: float | None = None, threadsafe: bool = True,
-                 rate_limit=None, implemented: bool = True, resources=None):
+                 rate_limit=None, implemented: bool = True, resources=None, env: Env | None = None):
         self.app = app
         self.fn = fn
         self.name = name
@@ -229,6 +233,12 @@ class Task:
         self.rate_limit = rate_limit
         self.rate_per_sec = None if rate_limit is None else parse_rate(rate_limit)
         self.resources = check_resources(f"resources of task {name!r}", resources)
+        if env is not None:
+            if not isinstance(env, Env):
+                raise TypeError(f"env of task {name!r} must be an Env from app.env(...), got {type(env).__name__}")
+            if env.app is not app:
+                raise ValueError(f"env {env.name!r} belongs to a different App than task {name!r}")
+        self.env = env
         self.implemented = implemented
         self.declared = not implemented
         functools.update_wrapper(self, fn)
