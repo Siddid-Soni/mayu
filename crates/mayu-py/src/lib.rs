@@ -384,6 +384,10 @@ impl Worker {
         self.inner.complete(token, Outcome::Retry { countdown_ms, error });
     }
 
+    fn complete_redeliver(&self, token: u64) {
+        self.inner.complete_redeliver(token);
+    }
+
     /// Pools resize their `pool:<name>` resource as instances are discarded and rebuilt.
     fn adjust_capacity(&self, resource: &str, delta: f64) -> PyResult<()> {
         self.inner.adjust_capacity(resource, delta).map_err(core_err)

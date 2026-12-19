@@ -2,6 +2,8 @@ import asyncio
 import collections
 import logging
 import math
+import os
+import sys
 import queue
 import signal
 import threading
@@ -11,6 +13,7 @@ import traceback
 from . import _native, otel
 from . import gpu as gpu_mod
 from . import thp as thp_mod
+from .env import EnvChild, check_env_name, check_python_path
 from .exceptions import DiscardInstance, Retry, SoftTimeLimitExceeded, TimeLimitExceeded
 from .limits import TimeLimits
 from .pool import PoolContext, check_pool_name
@@ -184,7 +187,8 @@ class WorkerRunner:
                  resources: dict[str, float] | None = None, pools: dict[str, int] | None = None,
                  thp: str = "python", pool_mode: str = "eager", schedule: str | None = None,
                  preload: list[str] | None = None, gpu_monitor: str = "auto", gpu_interval: float = 2.0,
-                 autotune: str | None = None, lookahead: bool = False):
+                 autotune: str | None = None, lookahead: bool = False,
+                 envs: dict[str, str] | None = None, app_path: str | None = None):
         if threads < 1:
             raise ValueError("threads must be >= 1")
         if visibility_timeout <= 0 or heartbeat_interval <= 0:
@@ -252,8 +256,14 @@ class WorkerRunner:
         parkable = [self.app.pools[p] for p in self.lazy_pools if self.app.pools[p].parked] if self.lazy else []
         self._parkable = bool(parkable)  # false: no park, unpark or stage is ever asked of, or reported by, this worker
         self._stageable = any(p.stager is not None for p in parkable)
+        self._app_path = app_path or getattr(app, "_import_path", None)
+        self._used_envs = self._plan_envs(envs)
         self.task_resources = self._served_requests(left)
-        self.capacity = {**left, **{f"pool:{p}": float(n) for p, n in self._loaded.items()}}
+        self.capacity = {
+            **left,
+            **{f"pool:{p}": float(n) for p, n in self._loaded.items()},
+            **{f"env:{e}": 1.0 for e in self._used_envs},
+        }
         self._tuner = self._plan_autotune(autotune)
         self.strict_priority = bool(queues)  # only a non-empty explicit list is a priority order
         self.prefetch_multiplier = prefetch_multiplier
@@ -292,6 +302,7 @@ class WorkerRunner:
         self._spans: dict = {}
         self._spans_lock = threading.Lock()
         self._states: dict[str, _PoolState] = {}  # loaded pools in load order; only start() adds to it
+        self._env_children: dict[str, EnvChild] = {}
         self._checked_out: dict = {}  # token -> [_Held], so the hard limit can find what a zombie holds
         self._held_lock = threading.Lock()
 
@@ -449,7 +460,7 @@ class WorkerRunner:
         """Requests of the tasks on served queues (plus one `pool:` slot per pool used), checked against `left`."""
         out = {}
         for t in sorted(self.app.registry.values(), key=lambda t: t.name):
-            if t.queue not in self.queues or not (t.resources or t.pools):
+            if t.queue not in self.queues or not (t.resources or t.pools or getattr(t, "env", None)):
                 continue
             for name, amount in sorted(t.resources.items()):
                 if name not in self.resources:
@@ -464,8 +475,101 @@ class WorkerRunner:
                         f"or route the task to a bigger worker")
             if self.lazy and t.pools:  # its own request plus every model it needs in memory at once
                 self._check_lazy_fit(t)
-            out[t.name] = {**t.resources, **{f"pool:{p}": 1.0 for p in t.pools.values()}}
+            req = {**t.resources, **{f"pool:{p}": 1.0 for p in t.pools.values()}}
+            t_env = getattr(t, "env", None)
+            if t_env is not None:
+                req[f"env:{t_env.name}"] = 1.0
+            out[t.name] = req
         return out
+
+    def _plan_envs(self, envs: dict[str, str] | None) -> dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]]:
+        """Validates --envs overrides and served tasks' env= declarations; returns per-env spawn config."""
+        overrides: dict[str, str] = {}
+        if envs is not None:
+            if not isinstance(envs, dict):
+                raise TypeError(f"envs must be a dict like {{'legacy': '/path/to/python'}}, got {type(envs).__name__}")
+            for name, py in envs.items():
+                check_env_name(name)
+                if name not in getattr(self.app, "envs", {}):
+                    raise ValueError(f"--envs names env {name!r}, which this app does not define; "
+                                     f"declare it with app.env({name!r}, python=...)")
+                overrides[name] = check_python_path(py)
+        by_env: dict[str, list] = {}
+        for t in sorted(self.app.registry.values(), key=lambda t: t.name):
+            if t.queue not in self.queues or getattr(t, "env", None) is None:
+                continue
+            if t.pools:
+                names = ", ".join(sorted(set(t.pools.values())))
+                raise ValueError(f"task {t.name!r} uses both env {t.env.name!r} and pool(s) {names}; "
+                                 f"pools in task environments are not supported yet")
+            by_env.setdefault(t.env.name, []).append(t)
+        for name in overrides:
+            if name not in by_env:
+                log.warning("env %r is overridden in --envs but no task on the served queues uses it", name)
+        plan: dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]] = {}
+        for name, tasks in by_env.items():
+            env_obj = self.app.envs[name]
+            python = overrides.get(name, env_obj.python)
+            app_spec = env_obj.app_path or self._app_path or self._discover_app_path(env_obj, tasks)
+            extra_paths = self._discover_extra_paths(app_spec, tasks, env_obj.imports)
+            plan[name] = (python, app_spec, env_obj.imports, extra_paths)
+        return plan
+
+    def _discover_app_path(self, env_obj, tasks: list) -> str:
+        """Finds 'module:attr' for self.app when started via app.worker() instead of CLI."""
+        candidate_mods: list[str] = []
+        for t in tasks:
+            mod_name = getattr(t.fn, "__module__", None)
+            qualname = getattr(t.fn, "__qualname__", "")
+            if not mod_name or mod_name == "__main__" or "<locals>" in qualname:
+                raise ValueError(
+                    f"cannot import task {t.name!r} in env {env_obj.name!r}: defined in {mod_name!r} "
+                    f"({qualname!r}); move the task to an importable module or pass app='module:app' "
+                    f"to app.env({env_obj.name!r}, ...)"
+                )
+            if mod_name not in candidate_mods:
+                candidate_mods.append(mod_name)
+        seen: set[str] = set()
+        for mod_name in [*candidate_mods, *(m for m in list(sys.modules) if m != "__main__")]:
+            if mod_name in seen:
+                continue
+            seen.add(mod_name)
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
+            try:
+                items = list(vars(mod).items())
+            except TypeError:
+                continue
+            for attr, obj in items:
+                if obj is self.app and not attr.startswith("__"):
+                    return f"{mod_name}:{attr}"
+        raise ValueError(
+            f"cannot discover import path for app used by env {env_obj.name!r}; "
+            f"assign the App to a module-level variable or pass app='module:app' to app.env({env_obj.name!r}, ...)"
+        )
+
+    @staticmethod
+    def _discover_extra_paths(app_spec: str, tasks: list, imports: tuple[str, ...]) -> tuple[str, ...]:
+        """Directories needed for the child interpreter to import the user's app and task modules."""
+        mod_names = [app_spec.partition(":")[0], *(getattr(t.fn, "__module__", "") for t in tasks), *imports]
+        paths: list[str] = []
+        cwd = os.getcwd()
+        if cwd:
+            paths.append(cwd)
+        for mod_name in mod_names:
+            mod = sys.modules.get(mod_name)
+            mod_file = getattr(mod, "__file__", None)
+            if not mod_file:
+                continue
+            root = os.path.dirname(os.path.abspath(mod_file))
+            # For a package's __init__.py, step up one more level than its dots count.
+            depth = mod_name.count(".") + (1 if os.path.basename(mod_file) == "__init__.py" else 0)
+            for _ in range(depth):
+                root = os.path.dirname(root)
+            if root and root not in paths:
+                paths.append(root)
+        return tuple(paths)
 
     def _check_lazy_fit(self, t) -> None:
         need: dict[str, int] = {r: round(a * 1000) for r, a in t.resources.items()}
@@ -496,8 +600,10 @@ class WorkerRunner:
         rate_limits = {t.name: t.rate_per_sec for t in self.app.registry.values() if t.rate_per_sec is not None}
         self._load_pools()  # before the native worker: it starts fetching as soon as it exists
         try:
+            self._start_envs()
             self.native = self._start_native(rate_limits)
         except BaseException:
+            self._close_envs()
             self._close_pools()
             raise
         for name in self._preload if self.lazy else ():  # the dispatcher already counts them (lazy_pools)
@@ -584,6 +690,7 @@ class WorkerRunner:
             self._lookahead_thread.join(max(0.0, deadline - time.monotonic()))
         remaining_ms = int(max(0.0, deadline - time.monotonic()) * 1000)
         self.native.shutdown(max(remaining_ms, 1000))
+        self._close_envs()
         self._close_pools()  # what threads past the grace period still hold is not closed
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._loop_thread.join(1.0)
@@ -603,6 +710,23 @@ class WorkerRunner:
         return self.restart_reason
 
     # -- pools ---------------------------------------------------------------
+
+    def _start_envs(self) -> None:
+        for name, (python, app_spec, imports, extra_paths) in self._used_envs.items():
+            child = EnvChild(
+                name, python, app_path=app_spec, imports=imports, extra_paths=extra_paths,
+                allow_pickle=self.app.allow_pickle, broker_url=self.app.broker_url,
+            )
+            child.start()
+            self._env_children[name] = child
+
+    def _close_envs(self) -> None:
+        for child in reversed(list(self._env_children.values())):
+            try:
+                child.close()
+            except Exception:
+                log.exception("closing env runner %r failed", child.name)
+        self._env_children.clear()
 
     def _load_pools(self) -> None:
         """Builds every instance of every loaded pool, one at a time, in `pools` order then index order.
@@ -1154,6 +1278,12 @@ class WorkerRunner:
                 log.exception("worker supervisor step failed")  # the supervisor must outlive a bad tick
 
     def _on_hard_limit(self, run) -> None:
+        if len(run.context) == 3:
+            task, _slot, child = run.context
+            # Killing the child unblocks the parent slot thread; do not zombie the slot or count it.
+            child.kill()
+            self._report_error(run.token, task, TimeLimitExceeded(f"hard time limit ({run.hard}s) exceeded"))
+            return
         task, slot = run.context
         slot.zombie = True
         if task.pools:
@@ -1204,6 +1334,16 @@ class WorkerRunner:
             with self._spans_lock:
                 self._spans[ready.token] = span
         planned = bool(plan)  # true until something carries the plan out
+        if getattr(task, "env", None) is not None:
+            if planned:  # an env task uses no pool, but it may have to evict a lazy pool to make room
+                planned = False
+                try:
+                    self._checkout(ready.token, task, plan)
+                except BaseException as e:
+                    self._report_error(ready.token, task, e)
+                    return
+            self._run_in_env(ready, task, slot)
+            return
         try:
             serializer = for_content_type(ready.content_type, allow_pickle=self.app.allow_pickle)
             args, kwargs, *extra = serializer.loads(ready.payload)
@@ -1233,6 +1373,48 @@ class WorkerRunner:
         with self._spans_lock:
             span = self._spans.pop(token, None)
         otel.end(span, error)
+
+    def _run_in_env(self, ready, task, slot: _Slot) -> None:
+        token = ready.token
+        child = self._env_children[task.env.name]
+        run = self._limits.arm(token, slot.ident, None, task.hard_time_limit, context=(task, slot, child))
+        try:
+            with otel.activate(self._span(token)):
+                reply = child.run(
+                    ready.id, ready.task, ready.content_type, bytes(ready.payload),
+                    result_needed=self.app.result_ttl is not None,
+                )
+        except BaseException as e:
+            owned = run is None or self._limits.disarm(run)
+            if owned:
+                self._report_error(token, task, e)
+            return
+        owned = run is None or self._limits.disarm(run)
+        if not owned:
+            return  # hard limit already killed the child and settled this task; slot stays alive
+        if reply is None:
+            # Child crashed unexpectedly (e.g. os._exit / segfault): redeliver against --max-deliveries.
+            self._end_span(token, RuntimeError(f"env {task.env.name!r} runner crashed"))
+            self.native.complete_redeliver(token)
+            self._settled()
+            return
+        kind = reply.get("type")
+        if kind == "ok":
+            self._end_span(token)
+            follow_ups = [tuple(cb) for cb in reply.get("follow_ups") or ()]
+            try:
+                self.native.complete_success(token, reply.get("result"), follow_ups)
+            except (TypeError, ValueError, OverflowError) as e:
+                self.native.complete_failure(token, f"bad link callback: {e!r}", traceback.format_exc())
+            self._settled()
+        elif kind == "retry":
+            self._end_span(token)
+            self.native.complete_retry(token, reply.get("countdown_ms"), reply.get("error") or "Retry requested")
+            self._settled()
+        else:
+            self._end_span(token)
+            self.native.complete_failure(token, reply.get("error") or "env runner error", reply.get("traceback") or "")
+            self._settled()
 
     def _run_sync(self, token, task, serializer, args, kwargs, slot: _Slot, links=(), plan=_NO_PLAN) -> None:
         """Exactly one outcome per task, and a soft-limit exception never leaves this method.

@@ -8,6 +8,7 @@ import sys
 import time
 
 from .app import App
+from .env import parse_envs
 
 log = logging.getLogger("mayu.cli")
 
@@ -21,6 +22,7 @@ def load_app(path: str) -> App:
     obj = getattr(importlib.import_module(module_name), attr)
     if not isinstance(obj, App):
         raise TypeError(f"{path!r} is a {type(obj).__name__}, not a mayu.App")
+    obj._import_path = path
     return obj
 
 
@@ -126,7 +128,8 @@ def _build_runner(app, args, threads: int):
                         resources=args.resources, pools=args.pools, thp=args.thp,
                         pool_mode=args.pool_mode, schedule=args.schedule, preload=args.preload,
                         gpu_monitor=args.gpu_monitor, gpu_interval=args.gpu_interval,
-                        autotune=args.autotune, lookahead=args.lookahead)
+                        autotune=args.autotune, lookahead=args.lookahead,
+                        envs=args.envs, app_path=args.app)
 
 
 def _cmd_worker(args) -> int:
@@ -149,6 +152,12 @@ def _cmd_worker(args) -> int:
         return 2
     try:
         args.preload = parse_preload(args.preload)
+    except ValueError as e:
+        print(f"mayu: {e}", file=sys.stderr)
+        return 2
+    try:
+        raw_envs = args.envs if args.envs is not None else os.environ.get("MAYU_ENVS")
+        args.envs = parse_envs(raw_envs)
     except ValueError as e:
         print(f"mayu: {e}", file=sys.stderr)
         return 2
@@ -347,6 +356,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="what each worker process has, e.g. gpu=1,vram_gb=7.5,cpu=12; a task starts only when "
                         "its resources= requests fit in what is left. gpu=auto and vram_gb=auto read it from the "
                         "visible GPUs (needs mayu[gpu])")
+    w.add_argument("--envs", action="append", default=None, metavar="NAME=PYTHON,...",
+                   help="override interpreter paths for app.env(...) environments, e.g. "
+                        "legacy=/opt/venvs/py313/bin/python (repeatable or comma-separated; also MAYU_ENVS)")
     w.add_argument("--pools", default=os.environ.get("MAYU_POOLS") or None, metavar="NAME=COUNT,...",
                    help="instances of each model pool to load in each worker process, e.g. gemma=2,tts=3 "
                         "(pools are declared in code with @app.pool)")

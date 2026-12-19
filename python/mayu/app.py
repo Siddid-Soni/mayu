@@ -2,9 +2,11 @@ import datetime as dt
 import logging
 import os
 import threading
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from . import _native
+from .env import Env, check_env_name, check_python_path
 from .handle import TaskHandle
 from .pool import Pool, Use, check_discard_on, check_linger, check_pool_name
 from .serializers import PICKLE, get_serializer
@@ -17,7 +19,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("mayu.app")
 
 _TASK_OPTIONS = frozenset({"name", "queue", "max_retries", "retry_on", "soft_time_limit", "hard_time_limit",
-                           "threadsafe", "rate_limit", "resources"})
+                           "threadsafe", "rate_limit", "resources", "env"})
 
 
 def _is_memory_url(url: str) -> bool:
@@ -43,6 +45,8 @@ class App:
         self.max_retries = max_retries
         self.registry: dict[str, Task] = {}
         self.pools: dict[str, Pool] = {}
+        self.envs: dict[str, Env] = {}
+        self._import_path: str | None = None
         self._client = None
         self._client_lock = threading.Lock()
         self._registry_lock = threading.Lock()
@@ -69,10 +73,10 @@ class App:
     def task(self, fn=None, /, *, name: str | None = None, queue: str | None = None,
              max_retries: int | None = None, retry_on=(),
              soft_time_limit: float | None = None, hard_time_limit: float | None = None, threadsafe: bool = True,
-             rate_limit=None, resources=None):
+             rate_limit=None, resources=None, env: Env | None = None):
         options = dict(name=name, queue=queue, max_retries=max_retries, retry_on=retry_on,
                        soft_time_limit=soft_time_limit, hard_time_limit=hard_time_limit, threadsafe=threadsafe,
-                       rate_limit=rate_limit, resources=resources)
+                       rate_limit=rate_limit, resources=resources, env=env)
         return self._register(fn, options, implemented=True)
 
     def declare(self, fn=None, /, **options):
@@ -92,6 +96,7 @@ class App:
                 threadsafe=options.get("threadsafe", True),
                 rate_limit=options.get("rate_limit"),
                 resources=options.get("resources"),
+                env=options.get("env"),
                 implemented=implemented,
             )
             with self._registry_lock:
@@ -133,6 +138,27 @@ class App:
             return pool
 
         return register
+
+    def env(self, name: str, /, *, python: str | os.PathLike, app: str | None = None,
+            imports: Sequence[str] | None = None) -> Env:
+        """Declare a separate Python environment for tasks marked with @app.task(env=...)."""
+        check_env_name(name)
+        python = check_python_path(python)
+        if app is not None:
+            if not isinstance(app, str) or ":" not in app or not app.partition(":")[0] or not app.partition(":")[2]:
+                raise ValueError(f"env app must look like 'package.module:app', got {app!r}")
+        if imports is None:
+            import_tuple: tuple[str, ...] = ()
+        elif isinstance(imports, str) or not all(isinstance(m, str) and m.strip() for m in imports):
+            raise TypeError(f"env imports must be a sequence of module names, got {imports!r}")
+        else:
+            import_tuple = tuple(imports)
+        env = Env(self, name, python, app_path=app, imports=import_tuple)
+        with self._registry_lock:
+            if name in self.envs:
+                raise ValueError(f"env {name!r} is already registered")
+            self.envs[name] = env
+        return env
 
     def use(self, name: str) -> Use:
         """A task parameter's default that is filled with an instance of the pool ``name`` on the worker."""

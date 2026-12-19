@@ -709,6 +709,38 @@ with app.worker(threads=8, resources={"gpu": 1}):   # tasks run on threads of th
   `max_memory_per_process`, or more zombie threads than `max_zombie_threads`) it stops instead; `w.restart_reason`
   says why.
 
+## Per-task environments
+
+When most tasks run on one interpreter (for example free-threaded Python 3.14t) but some need a
+different virtualenv (for example Python 3.13 for a dependency without 3.14t wheels), declare an
+environment with `app.env()` and attach it to tasks with `env=`:
+
+```python
+legacy = app.env("legacy", python="/opt/venvs/py313/bin/python")
+
+@app.task(env=legacy, resources={"gpu": 0.5})
+def encode(path: str) -> str:
+    ...
+```
+
+Override interpreter paths per host with `--envs` (repeatable or comma-separated) or `MAYU_ENVS`:
+
+```bash
+mayu worker tasks:app --resources gpu=1 --envs legacy=/srv/venvs/py313/bin/python
+```
+
+- The worker spawns (never forks) one long-lived `python -m mayu.runner` child per used env and
+  talks to it over dedicated `os.pipe()` file descriptors, leaving stdout/stderr free for task logs.
+- The parent keeps fetching, acks, retries, hard time limits, metrics and one shared resource
+  ledger across every env (enforcing one task at a time per env via a synthetic `env:<name>`
+  resource; the `env:` prefix is reserved in `resources=`).
+- If a child crashes (`os._exit`, segfault), the parent redelivers the task against
+  `--max-deliveries` without burning `max_retries`, dead-lettering it as a poison message once
+  exceeded. A hard time limit kills and respawns the child and settles the task as
+  `TimeLimitExceeded` without zombifying the parent slot.
+- Opt-in: tasks without `env=` run in-process as before. Pools in env tasks fail fast at startup;
+  `mayu.progress()` and soft time limits across the pipe are planned for follow-up PRs.
+
 ## Memory and huge pages
 
 On Linux with transparent huge pages set to `always` (the default on Arch, Fedora and RHEL), a
